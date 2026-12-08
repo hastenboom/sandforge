@@ -634,7 +634,7 @@ export function reduce(
         return next;
       }
 
-      const msg = `Task ${task.id} passed lint, typecheck & TDD tests. Ready for human review & merge.`;
+      const msg = `Task ${task.id} passed lint, typecheck & TDD tests. Ready for user review & merge.`;
       next.lastChange = {
         status: "ok",
         message: msg,
@@ -652,7 +652,7 @@ export function reduce(
         const discardedDeps = getDiscardedDependencies(next, task);
         if (discardedDeps.length > 0) {
           task.status = "unfixable";
-          task.report = `Cannot recover Task ${task.id}: required dependency [${discardedDeps.join(", ")}] was discarded by human.`;
+          task.report = `Cannot recover Task ${task.id}: required dependency [${discardedDeps.join(", ")}] was discarded by user.`;
           const msg = `Task ${task.id} marked unfixable because dependency [${discardedDeps.join(", ")}] was discarded.`;
           next.lastChange = {
             status: "blocked",
@@ -746,7 +746,7 @@ export function reduce(
       const suffix = td.ready
         ? " All tasks finalized — container is now ready to destroy."
         : "";
-      const msg = `Human approved Task ${task.id}. Merged into host main branch.${suffix}`;
+      const msg = `User approved Task ${task.id}. Merged into host main branch.${suffix}`;
       next.lastChange = {
         status: "ok",
         message: msg,
@@ -768,7 +768,7 @@ export function reduce(
       const suffix = td.ready
         ? " All tasks finalized — container is now ready to destroy."
         : "";
-      const msg = `Human manually discarded Task ${task.id} (was: ${prevStatus}). Changes for ${task.id} dropped.${suffix}`;
+      const msg = `User manually discarded Task ${task.id} (was: ${prevStatus}). Changes for ${task.id} dropped.${suffix}`;
       next.lastChange = {
         status: "warn",
         message: msg,

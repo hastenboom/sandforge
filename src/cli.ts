@@ -6,7 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { createCliAgentRunner, type AgentKind } from "./agent-adapter.ts";
 import { loadInput } from "./input-loader.ts";
-import type { MergePolicy, Task } from "./lifecycle.ts";
+import type { GateStatus, MergePolicy, Task } from "./lifecycle.ts";
 import {
   runSandForge,
   type QualityGateCommands,
@@ -33,16 +33,87 @@ const VALID_AGENTS: ReadonlySet<AgentKind> = new Set([
 const USAGE =
   "Usage: sandforge <prompt|prd-file|github-issue-url> [--auto-merge] [--agent claude|codex|antigravity] [--model <name>] [--image <docker-image>] [--lint <cmd>] [--typecheck <cmd>] [--test <cmd>]";
 
-export function parseCliArgs(argv: string[]): CliOptions {
+const ANSI = {
+  green: "\x1b[32m",
+  red: "\x1b[31m",
+  yellow: "\x1b[33m",
+  dim: "\x1b[2m",
+  reset: "\x1b[0m",
+};
+
+function colorizeGate(status: GateStatus): string {
+  if (status === "pass") return `${ANSI.green}✓${ANSI.reset}`;
+  if (status === "fail") return `${ANSI.red}✗${ANSI.reset}`;
+  return `${ANSI.dim}-${ANSI.reset}`;
+}
+
+function colorizeTaskStatus(task: Task): string {
+  const label = task.status.replace(/_/g, " ");
+  if (task.status === "merged" || task.status === "ready_to_merge") {
+    return `${ANSI.green}✓ ${label}${ANSI.reset}`;
+  }
+  if (task.status === "failed" || task.status === "unfixable") {
+    return `${ANSI.red}✗ ${label}${ANSI.reset}`;
+  }
+  if (task.status === "discarded") {
+    return `${ANSI.yellow}- ${label}${ANSI.reset}`;
+  }
+  return `${ANSI.dim}${label}${ANSI.reset}`;
+}
+
+function padVisible(text: string, width: number): string {
+  const plain = text.replace(/\x1b\[[0-9;]*m/g, "");
+  return text + " ".repeat(Math.max(0, width - plain.length));
+}
+
+export function formatTaskTable(tasks: Task[]): string {
+  if (tasks.length === 0) return "(no tasks)";
+
+  const idW = Math.max(2, ...tasks.map((t) => t.id.length));
+  const titleW = Math.min(44, Math.max(5, ...tasks.map((t) => t.title.length)));
+  const gateW = 5;
+  const statusW = 16;
+
+  const sep = `+-${"-".repeat(idW)}-+-${"-".repeat(titleW)}-+-${"-".repeat(gateW)}-+-${"-".repeat(gateW)}-+-${"-".repeat(gateW)}-+-${"-".repeat(statusW)}-+`;
+  const header = `| ${padVisible("ID", idW)} | ${padVisible("Task", titleW)} | ${padVisible("Lint", gateW)} | ${padVisible("Types", gateW)} | ${padVisible("TDD", gateW)} | ${padVisible("Status", statusW)} |`;
+
+  const rows = tasks.map((t) => {
+    const title =
+      t.title.length > titleW ? `${t.title.slice(0, titleW - 1)}…` : t.title;
+    return `| ${padVisible(t.id, idW)} | ${padVisible(title, titleW)} | ${padVisible(colorizeGate(t.gates.lint), gateW)} | ${padVisible(colorizeGate(t.gates.typecheck), gateW)} | ${padVisible(colorizeGate(t.gates.tddTests), gateW)} | ${padVisible(colorizeTaskStatus(t), statusW)} |`;
+  });
+
+  const reports = tasks
+    .filter((t) => t.report)
+    .map((t) => `${ANSI.red}✗ Task ${t.id} report:${ANSI.reset} ${t.report}`);
+
+  return [sep, header, sep, ...rows, sep, ...reports].join("\n");
+}
+
+export function loadEnvDefaults(cwd = process.cwd()): void {
+  const envPath = join(cwd, ".env");
+  if (existsSync(envPath) && typeof process.loadEnvFile === "function") {
+    process.loadEnvFile(envPath);
+  }
+}
+
+export function parseCliArgs(
+  argv: string[],
+  env: Record<string, string | undefined> = process.env,
+): CliOptions {
   let target: string | undefined;
-  let mergePolicy: MergePolicy = "human_review";
-  let agent: AgentKind = "claude";
-  let model: string | undefined;
-  let image = "sandforge:latest";
+  let mergePolicy: MergePolicy =
+    env.SANDFORGE_MERGE_POLICY === "auto_merge" ? "auto_merge" : "human_review";
+
+  const envAgent = env.SANDFORGE_AGENT as AgentKind | undefined;
+  let agent: AgentKind =
+    envAgent && VALID_AGENTS.has(envAgent) ? envAgent : "claude";
+  let model: string | undefined = env.SANDFORGE_MODEL || undefined;
+  let image = env.SANDFORGE_IMAGE || "sandforge:latest";
   const gates: QualityGateCommands = {
-    lint: "npm run lint",
-    typecheck: "npm run typecheck",
-    tddTests: "npm test",
+    lint: env.SANDFORGE_LINT || "npm run lint",
+    typecheck: env.SANDFORGE_TYPECHECK || "npm run typecheck",
+    tddTests: env.SANDFORGE_TEST || "npm test",
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -52,7 +123,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
     } else if (arg === "--agent" && argv[i + 1]) {
       const candidate = argv[++i]! as AgentKind;
       if (!VALID_AGENTS.has(candidate)) {
-        throw new Error(`Unknown agent "${candidate}". Expected one of: claude, codex, antigravity.`);
+        throw new Error(
+          `Unknown agent "${candidate}". Expected one of: claude, codex, antigravity.`,
+        );
       }
       agent = candidate;
     } else if (arg === "--model" && argv[i + 1]) {
@@ -81,25 +154,21 @@ export function parseCliArgs(argv: string[]): CliOptions {
 
 export function formatRunReport(result: RunSandForgeResult): string {
   if (result.status === "blocked") {
-    return `Blocked by prompt-injection guard: ${(result.findings ?? []).join(", ")}`;
+    return `${ANSI.red}✗ Blocked by prompt-injection guard:${ANSI.reset} ${(result.findings ?? []).join(", ")}`;
   }
 
-  const lines = result.state.tasks.map((t) => {
-    const base = `- Task ${t.id} (${t.title}): ${t.status}`;
-    return t.report ? `${base}\n  Report: ${t.report}` : base;
-  });
-
   return [
-    `SandForge run finished (${result.state.container.status}, worktree ${result.state.worktree.status}).`,
-    ...lines,
+    `SandForge run finished (container: ${result.state.container.status}, worktree: ${result.state.worktree.status}).`,
+    formatTaskTable(result.state.tasks),
   ].join("\n");
 }
 
-async function promptHumanReview(task: Task): Promise<"merge" | "discard"> {
+async function promptUserReview(task: Task): Promise<"merge" | "discard"> {
+  console.log(`\n${formatTaskTable([task])}`);
   const rl = createInterface({ input: stdin, output: stdout });
   try {
     const answer = await rl.question(
-      `Task ${task.id} (${task.title}) passed all gates. Merge into main? [y/N] `,
+      `Merge Task ${task.id} into main? [y/N] `,
     );
     return answer.trim().toLowerCase().startsWith("y") ? "merge" : "discard";
   } finally {
@@ -138,6 +207,7 @@ function resolveHostAgentContainerConfig(kind: AgentKind): {
 }
 
 async function main(): Promise<void> {
+  loadEnvDefaults();
   const opts = parseCliArgs(process.argv.slice(2));
   const input = await loadInput(opts.target);
   const agent = createCliAgentRunner(opts.agent, opts.model);
@@ -156,7 +226,7 @@ async function main(): Promise<void> {
       sandbox: createDockerSandboxProvider({ image: opts.image, mounts, env }),
       agent,
       onReviewTask:
-        opts.mergePolicy === "human_review" ? promptHumanReview : undefined,
+        opts.mergePolicy === "human_review" ? promptUserReview : undefined,
     },
   );
 

@@ -5,6 +5,11 @@ import type { SandboxInstance } from "./sandbox.ts";
 
 export type AgentKind = "claude" | "codex" | "antigravity";
 
+export interface CliAgentOptions {
+  model?: string;
+  onStatus?: (line: string) => void;
+}
+
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -15,7 +20,7 @@ function buildCommand(kind: AgentKind, prompt: string, model?: string): string {
     return `codex exec --dangerously-bypass-approvals-and-sandbox${modelFlag} ${shellQuote(prompt)}`;
   }
   const bin = kind === "claude" ? "claude" : "agy";
-  return `${bin} --dangerously-skip-permissions${modelFlag} -p ${shellQuote(prompt)}`;
+  return `${bin} --dangerously-skip-permissions${modelFlag} --output-format stream-json -p ${shellQuote(prompt)}`;
 }
 
 function parseTaskSpecs(output: string): TaskSpec[] {
@@ -33,17 +38,100 @@ function parseTaskSpecs(output: string): TaskSpec[] {
   return parsed;
 }
 
+interface StreamJsonEvent {
+  type?: string;
+  model?: string;
+  result?: string;
+  usage?: { input_tokens?: number; output_tokens?: number };
+  total_cost_usd?: number;
+  message?: {
+    model?: string;
+    content?: Array<{ type?: string; name?: string; text?: string }>;
+  };
+}
+
+function processStreamLine(
+  line: string,
+  onStatus?: (line: string) => void,
+): { finalResult?: string; assistantText?: string } {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return {};
+
+  try {
+    const evt = JSON.parse(trimmed) as StreamJsonEvent;
+    if (evt.type === "system" && evt.model) {
+      onStatus?.(`[model] ${evt.model}`);
+    }
+    if (evt.message?.content) {
+      for (const block of evt.message.content) {
+        if (block.type === "tool_use" && block.name) {
+          onStatus?.(`[tool] ${block.name}`);
+        }
+      }
+      const text = evt.message.content
+        .filter((b) => b.type === "text" && b.text)
+        .map((b) => b.text!)
+        .join("");
+      if (text) return { assistantText: text };
+    }
+    if (evt.type === "result") {
+      if (evt.usage) {
+        const inTok = evt.usage.input_tokens ?? 0;
+        const outTok = evt.usage.output_tokens ?? 0;
+        const cost =
+          typeof evt.total_cost_usd === "number"
+            ? ` ($${evt.total_cost_usd.toFixed(4)})`
+            : "";
+        onStatus?.(`[usage] in: ${inTok} tokens | out: ${outTok} tokens${cost}`);
+      }
+      if (typeof evt.result === "string") {
+        return { finalResult: evt.result };
+      }
+    }
+  } catch {
+    // Non-JSON line; ignore
+  }
+  return {};
+}
+
 async function runPrompt(
   kind: AgentKind,
   prompt: string,
   sandbox: SandboxInstance,
   model?: string,
+  onStatus?: (line: string) => void,
 ): Promise<string> {
-  const res = await sandbox.exec(buildCommand(kind, prompt, model));
+  let buffer = "";
+  let finalResult: string | undefined;
+  let lastAssistantText: string | undefined;
+
+  const res = await sandbox.exec(buildCommand(kind, prompt, model), {
+    onChunk(chunk) {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const parsed = processStreamLine(line, onStatus);
+        if (parsed.finalResult !== undefined) finalResult = parsed.finalResult;
+        if (parsed.assistantText !== undefined) {
+          lastAssistantText = parsed.assistantText;
+        }
+      }
+    },
+  });
+
+  if (buffer.trim()) {
+    const parsed = processStreamLine(buffer, onStatus);
+    if (parsed.finalResult !== undefined) finalResult = parsed.finalResult;
+    if (parsed.assistantText !== undefined) {
+      lastAssistantText = parsed.assistantText;
+    }
+  }
+
   if (res.exitCode !== 0) {
     throw new Error(`${kind} CLI failed (exit ${res.exitCode}): ${res.output}`);
   }
-  return res.output;
+  return finalResult ?? lastAssistantText ?? res.output;
 }
 
 const DEFAULT_MODELS: Partial<Record<AgentKind, string>> = {
@@ -55,8 +143,14 @@ const DEFAULT_MODELS: Partial<Record<AgentKind, string>> = {
  */
 export function createCliAgentRunner(
   kind: AgentKind,
-  model: string | undefined = DEFAULT_MODELS[kind],
+  modelOrOpts?: string | CliAgentOptions,
 ): AgentRunner {
+  const opts: CliAgentOptions =
+    typeof modelOrOpts === "string"
+      ? { model: modelOrOpts }
+      : (modelOrOpts ?? {});
+  const model = opts.model ?? DEFAULT_MODELS[kind];
+
   return {
     async decompose(input: RawInput, sandbox?: SandboxInstance): Promise<TaskSpec[]> {
       if (!sandbox) {
@@ -69,7 +163,7 @@ export function createCliAgentRunner(
         input.content,
       ].join("\n\n");
 
-      const output = await runPrompt(kind, prompt, sandbox, model);
+      const output = await runPrompt(kind, prompt, sandbox, model, opts.onStatus);
       return parseTaskSpecs(output);
     },
 
@@ -78,7 +172,7 @@ export function createCliAgentRunner(
         `Implement Task ${task.id}: ${task.title}`,
         "Follow red-green-refactor TDD, keep changes minimal, and ensure lint, typecheck, and tests pass.",
       ].join("\n\n");
-      await runPrompt(kind, prompt, sandbox, model);
+      await runPrompt(kind, prompt, sandbox, model, opts.onStatus);
     },
 
     async fixTask(
@@ -92,7 +186,7 @@ export function createCliAgentRunner(
         failureOutput,
         "Diagnose root cause, fix it cleanly, and verify lint, typecheck, and TDD tests pass.",
       ].join("\n\n");
-      await runPrompt(kind, prompt, sandbox, model);
+      await runPrompt(kind, prompt, sandbox, model, opts.onStatus);
     },
   };
 }

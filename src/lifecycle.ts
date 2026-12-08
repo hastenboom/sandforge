@@ -35,11 +35,7 @@ export type TaskStatus =
   | "discarded"
   | "merged";
 
-export interface TaskGates {
-  lint: GateStatus;
-  typecheck: GateStatus;
-  tddTests: GateStatus;
-}
+export type TaskGates = Record<string, GateStatus>;
 
 export interface Task {
   id: string;
@@ -96,9 +92,9 @@ export type SandForgeAction =
   | { type: "RUN_PROMPT_GUARD" }
   | { type: "CREATE_WORKTREE"; branch?: string }
   | { type: "START_CONTAINER" }
-  | { type: "DECOMPOSE_TASKS"; tasks: TaskSpec[] }
-  | { type: "RUN_TASK"; taskId: string; outcome?: "isolated_bug" }
-  | { type: "ANALYZE_AND_RECOVER"; taskId: string; fixSucceeds?: boolean }
+  | { type: "DECOMPOSE_TASKS"; tasks: TaskSpec[]; gateNames?: string[] }
+  | { type: "RUN_TASK"; taskId: string; outcome?: "isolated_bug"; failedGate?: string }
+  | { type: "ANALYZE_AND_RECOVER"; taskId: string; fixSucceeds?: boolean; failedGate?: string }
   | { type: "APPROVE_AND_MERGE"; taskId: string }
   | { type: "DISCARD_TASK"; taskId: string }
   | { type: "TEARDOWN_SANDBOX" }
@@ -126,17 +122,20 @@ export function isTerminalTask(task: Task): boolean {
   return TERMINAL_STATUSES.has(task.status);
 }
 
-export function createTask(spec: TaskSpec): Task {
+export function createTask(
+  spec: TaskSpec,
+  gateNames: string[] = ["lint", "typecheck", "tdd"],
+): Task {
+  const gates: TaskGates = {};
+  for (const name of gateNames) {
+    gates[name] = "pending";
+  }
   return {
     id: spec.id,
     title: spec.title,
     dependsOn: [...(spec.dependsOn ?? [])],
     status: "pending",
-    gates: {
-      lint: "pending",
-      typecheck: "pending",
-      tddTests: "pending",
-    },
+    gates,
     failureReason: null,
     attempts: 0,
     report: null,
@@ -256,6 +255,13 @@ function getDiscardedDependencies(state: SandForgeState, task: Task): string[] {
   });
 }
 
+function setAllGates(gates: TaskGates, status: GateStatus): TaskGates {
+  const next: TaskGates = {};
+  for (const key of Object.keys(gates)) {
+    next[key] = status;
+  }
+  return next;
+}
 function tryAutoMerge(next: SandForgeState, task: Task): boolean {
   if (next.mergePolicy !== "auto_merge") return false;
   if (task.status !== "ready_to_merge") return false;
@@ -567,7 +573,8 @@ export function reduce(
     }
 
     case "DECOMPOSE_TASKS": {
-      next.tasks = action.tasks.map(createTask);
+      const gateNames = action.gateNames ?? ["lint", "typecheck", "tdd"];
+      next.tasks = action.tasks.map((spec) => createTask(spec, gateNames));
       const ids = next.tasks.map((t) => t.id).join(", ");
       const msg = `Decomposed requirements into tasks: ${ids}.`;
       next.lastChange = {
@@ -587,8 +594,10 @@ export function reduce(
       if (action.outcome === "isolated_bug") {
         task.status = "failed";
         task.failureReason = "isolated_bug";
-        task.gates = { lint: "pass", typecheck: "pass", tddTests: "fail" };
-        const msg = `Task ${task.id} failed TDD test gate (isolated bug, attempt ${task.attempts}/${next.maxIterations}).`;
+        task.gates = setAllGates(task.gates, "pass");
+        const failKey = action.failedGate ?? Object.keys(task.gates).at(-1) ?? "tdd";
+        task.gates[failKey] = "fail";
+        const msg = `Task ${task.id} failed Verify Gate "${failKey}" (isolated bug, attempt ${task.attempts}/${next.maxIterations}).`;
         next.lastChange = {
           status: "warn",
           message: msg,
@@ -606,8 +615,12 @@ export function reduce(
         });
         task.status = "failed";
         task.failureReason = "dependency_missing";
-        task.gates = { lint: "pass", typecheck: "fail", tddTests: "fail" };
-        const msg = `Task ${task.id} ran ahead of dependency [${missing.join(", ")}] and failed typecheck & tests.`;
+        task.gates = setAllGates(task.gates, "fail");
+        const firstKey = Object.keys(task.gates)[0];
+        if (firstKey && Object.keys(task.gates).length > 1) {
+          task.gates[firstKey] = "pass";
+        }
+        const msg = `Task ${task.id} ran ahead of dependency [${missing.join(", ")}] and failed Verify Gates.`;
         next.lastChange = {
           status: "warn",
           message: msg,
@@ -620,10 +633,10 @@ export function reduce(
 
       task.status = "ready_to_merge";
       task.failureReason = null;
-      task.gates = { lint: "pass", typecheck: "pass", tddTests: "pass" };
+      task.gates = setAllGates(task.gates, "pass");
 
       if (tryAutoMerge(next, task)) {
-        const msg = `Task ${task.id} passed lint, typecheck & TDD tests — Auto-Merged into main.`;
+        const msg = `Task ${task.id} passed all Verify Gates — Auto-Merged into main.`;
         next.lastChange = {
           status: "ok",
           message: msg,
@@ -634,7 +647,7 @@ export function reduce(
         return next;
       }
 
-      const msg = `Task ${task.id} passed lint, typecheck & TDD tests. Ready for user review & merge.`;
+      const msg = `Task ${task.id} passed all Verify Gates. Ready for user review & merge.`;
       next.lastChange = {
         status: "ok",
         message: msg,
@@ -678,11 +691,11 @@ export function reduce(
         task.attempts += 1;
         task.status = "ready_to_merge";
         task.failureReason = null;
-        task.gates = { lint: "pass", typecheck: "pass", tddTests: "pass" };
+        task.gates = setAllGates(task.gates, "pass");
         const merged = tryAutoMerge(next, task);
         const msg = merged
-          ? `Dependencies for Task ${task.id} are now complete. Re-ran Task ${task.id} -> passed all gates & Auto-Merged.`
-          : `Dependencies for Task ${task.id} are now complete. Re-ran Task ${task.id} -> passed all gates (ready to merge).`;
+          ? `Dependencies for Task ${task.id} are now complete. Re-ran Task ${task.id} -> passed all Verify Gates & Auto-Merged.`
+          : `Dependencies for Task ${task.id} are now complete. Re-ran Task ${task.id} -> passed all Verify Gates (ready to merge).`;
         next.lastChange = {
           status: "ok",
           message: msg,
@@ -697,7 +710,7 @@ export function reduce(
         task.attempts += 1;
         task.status = "ready_to_merge";
         task.failureReason = null;
-        task.gates = { lint: "pass", typecheck: "pass", tddTests: "pass" };
+        task.gates = setAllGates(task.gates, "pass");
         const merged = tryAutoMerge(next, task);
         const msg = merged
           ? `AI fixed isolated bug in Task ${task.id} on retry ${task.attempts}/${next.maxIterations} -> passed & Auto-Merged.`

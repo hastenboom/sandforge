@@ -7,8 +7,11 @@ import type { SandboxInstance } from "./sandbox.ts";
 function makeFakeSandbox(output: string, exitCode = 0) {
   const commands: string[] = [];
   const sandbox: SandboxInstance = {
-    async exec(cmd) {
+    async exec(cmd, opts) {
       commands.push(cmd);
+      for (const line of output.split("\n")) {
+        if (line) opts?.onChunk?.(`${line}\n`);
+      }
       return { exitCode, output };
     },
     async destroy() {},
@@ -20,9 +23,9 @@ test("createCliAgentRunner decomposes input via claude, codex, or antigravity CL
   const jsonReply = '```json\n[{"id":"A","title":"Core API"},{"id":"B","title":"UI","dependsOn":["A"]}]\n```';
 
   for (const [kind, expectedBin] of [
-    ["claude", "claude --dangerously-skip-permissions -p"],
+    ["claude", "claude --dangerously-skip-permissions --output-format stream-json -p"],
     ["codex", "codex exec"],
-    ["antigravity", "agy --dangerously-skip-permissions --model 'Gemini 4 Hydrogen (Medium)' -p"],
+    ["antigravity", "agy --dangerously-skip-permissions --model 'Gemini 4 Hydrogen (Medium)' --output-format stream-json -p"],
   ] as const) {
     const { commands, sandbox } = makeFakeSandbox(jsonReply);
     const agent = createCliAgentRunner(kind);
@@ -60,4 +63,31 @@ test("createCliAgentRunner throws when CLI exits non-zero", async () => {
     () => agent.implementTask(task, sandbox),
     /antigravity CLI failed \(exit 1\): API key missing/,
   );
+});
+
+test("createCliAgentRunner parses stream-json events for usage status and final decompose output", async () => {
+  const stream = [
+    JSON.stringify({ type: "system", model: "Gemini 4 Hydrogen (Medium)" }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "read_file" }] } }),
+    JSON.stringify({
+      type: "result",
+      result: '[{"id":"A","title":"Streamed task"}]',
+      usage: { input_tokens: 1200, output_tokens: 340 },
+    }),
+  ].join("\n");
+
+  const statusLines: string[] = [];
+  const { sandbox } = makeFakeSandbox(stream);
+  const agent = createCliAgentRunner("antigravity", {
+    onStatus: (line) => statusLines.push(line),
+  });
+
+  const tasks = await agent.decompose(
+    { kind: "prompt", label: "Test", content: "Do it" },
+    sandbox,
+  );
+
+  assert.deepEqual(tasks, [{ id: "A", title: "Streamed task" }]);
+  assert.ok(statusLines.some((l) => l.includes("read_file")));
+  assert.ok(statusLines.some((l) => l.includes("1200") && l.includes("340")));
 });

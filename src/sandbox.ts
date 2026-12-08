@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -10,8 +10,12 @@ export interface ExecResult {
   output: string;
 }
 
+export interface ExecOptions {
+  onChunk?: (chunk: string) => void;
+}
+
 export interface SandboxInstance {
-  exec(command: string): Promise<ExecResult>;
+  exec(command: string, opts?: ExecOptions): Promise<ExecResult>;
   destroy(): Promise<void>;
 }
 
@@ -94,23 +98,28 @@ export function createDockerSandboxProvider(
       const containerId = stdout.trim();
 
       return {
-        async exec(command: string): Promise<ExecResult> {
-          try {
-            const res = await execFileAsync("docker", [
-              "exec",
-              containerId,
-              "sh",
-              "-c",
-              command,
-            ]);
-            return { exitCode: 0, output: `${res.stdout}${res.stderr}` };
-          } catch (err: unknown) {
-            const e = err as { code?: number; stdout?: string; stderr?: string };
-            return {
-              exitCode: typeof e.code === "number" ? e.code : 1,
-              output: `${e.stdout ?? ""}${e.stderr ?? ""}`,
+        exec(command: string, execOpts?: ExecOptions): Promise<ExecResult> {
+          return new Promise((resolve) => {
+            const child = spawn(
+              "docker",
+              ["exec", containerId, "sh", "-c", command],
+              { stdio: ["ignore", "pipe", "pipe"] },
+            );
+            let output = "";
+            const handle = (buf: Buffer) => {
+              const text = buf.toString("utf8");
+              output += text;
+              execOpts?.onChunk?.(text);
             };
-          }
+            child.stdout.on("data", handle);
+            child.stderr.on("data", handle);
+            child.on("close", (code) => {
+              resolve({ exitCode: code ?? 1, output });
+            });
+            child.on("error", (err) => {
+              resolve({ exitCode: 1, output: `${output}${err.message}` });
+            });
+          });
         },
         async destroy(): Promise<void> {
           await execFileAsync("docker", ["rm", "-f", containerId]);

@@ -5,12 +5,14 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { createCliAgentRunner, type AgentKind } from "./agent-adapter.ts";
+import { writeHandoffFile } from "./handoff.ts";
 import { loadInput } from "./input-loader.ts";
 import type { GateStatus, MergePolicy, Task } from "./lifecycle.ts";
 import {
+  DEFAULT_VERIFY_GATES,
   runSandForge,
-  type QualityGateCommands,
   type RunSandForgeResult,
+  type VerifyGate,
 } from "./orchestrator.ts";
 import { createDockerSandboxProvider } from "./sandbox.ts";
 import { gitWorktreeAdapter } from "./worktree.ts";
@@ -21,7 +23,7 @@ export interface CliOptions {
   agent: AgentKind;
   model?: string;
   image: string;
-  gates: QualityGateCommands;
+  verifyGates: VerifyGate[];
 }
 
 const VALID_AGENTS: ReadonlySet<AgentKind> = new Set([
@@ -31,7 +33,7 @@ const VALID_AGENTS: ReadonlySet<AgentKind> = new Set([
 ]);
 
 const USAGE =
-  "Usage: sandforge <prompt|prd-file|github-issue-url> [--auto-merge] [--agent claude|codex|antigravity] [--model <name>] [--image <docker-image>] [--lint <cmd>] [--typecheck <cmd>] [--test <cmd>]";
+  'Usage: sandforge <prompt|prd-file|github-issue-url> [--auto-merge] [--agent claude|codex|antigravity] [--model <name>] [--image <docker-image>] [--verify "name=cmd"]';
 
 const ANSI = {
   green: "\x1b[32m",
@@ -41,10 +43,10 @@ const ANSI = {
   reset: "\x1b[0m",
 };
 
-function colorizeGate(status: GateStatus): string {
-  if (status === "pass") return `${ANSI.green}✓${ANSI.reset}`;
-  if (status === "fail") return `${ANSI.red}✗${ANSI.reset}`;
-  return `${ANSI.dim}-${ANSI.reset}`;
+function colorizeGateBadge(name: string, status: GateStatus): string {
+  if (status === "pass") return `${name}${ANSI.green}✓${ANSI.reset}`;
+  if (status === "fail") return `${name}${ANSI.red}✗${ANSI.reset}`;
+  return `${name}${ANSI.dim}-${ANSI.reset}`;
 }
 
 function colorizeTaskStatus(task: Task): string {
@@ -66,28 +68,54 @@ function padVisible(text: string, width: number): string {
   return text + " ".repeat(Math.max(0, width - plain.length));
 }
 
+function visibleLength(text: string): number {
+  return text.replace(/\x1b\[[0-9;]*m/g, "").length;
+}
+
 export function formatTaskTable(tasks: Task[]): string {
   if (tasks.length === 0) return "(no tasks)";
 
+  const verifyStrings = tasks.map((t) =>
+    Object.entries(t.gates)
+      .map(([name, status]) => colorizeGateBadge(name, status))
+      .join(" "),
+  );
+
   const idW = Math.max(2, ...tasks.map((t) => t.id.length));
-  const titleW = Math.min(44, Math.max(5, ...tasks.map((t) => t.title.length)));
-  const gateW = 5;
-  const statusW = 16;
+  const titleW = Math.min(36, Math.max(4, ...tasks.map((t) => t.title.length)));
+  const verifyW = Math.max(6, ...verifyStrings.map(visibleLength));
 
-  const sep = `+-${"-".repeat(idW)}-+-${"-".repeat(titleW)}-+-${"-".repeat(gateW)}-+-${"-".repeat(gateW)}-+-${"-".repeat(gateW)}-+-${"-".repeat(statusW)}-+`;
-  const header = `| ${padVisible("ID", idW)} | ${padVisible("Task", titleW)} | ${padVisible("Lint", gateW)} | ${padVisible("Types", gateW)} | ${padVisible("TDD", gateW)} | ${padVisible("Status", statusW)} |`;
+  const header = `${padVisible("ID", idW)}  ${padVisible("Task", titleW)}  ${padVisible("Verify", verifyW)}  Status`;
+  const rule = `${"-".repeat(idW)}  ${"-".repeat(titleW)}  ${"-".repeat(verifyW)}  --------------`;
 
-  const rows = tasks.map((t) => {
+  const rows = tasks.map((t, i) => {
     const title =
       t.title.length > titleW ? `${t.title.slice(0, titleW - 1)}…` : t.title;
-    return `| ${padVisible(t.id, idW)} | ${padVisible(title, titleW)} | ${padVisible(colorizeGate(t.gates.lint), gateW)} | ${padVisible(colorizeGate(t.gates.typecheck), gateW)} | ${padVisible(colorizeGate(t.gates.tddTests), gateW)} | ${padVisible(colorizeTaskStatus(t), statusW)} |`;
+    return `${padVisible(t.id, idW)}  ${padVisible(title, titleW)}  ${padVisible(verifyStrings[i]!, verifyW)}  ${colorizeTaskStatus(t)}`;
   });
 
   const reports = tasks
     .filter((t) => t.report)
-    .map((t) => `${ANSI.red}✗ Task ${t.id} report:${ANSI.reset} ${t.report}`);
+    .map((t) => `${ANSI.red}✗ Task ${t.id}:${ANSI.reset} ${t.report}`);
 
-  return [sep, header, sep, ...rows, sep, ...reports].join("\n");
+  return [header, rule, ...rows, ...reports].join("\n");
+}
+
+function parseVerifyPair(spec: string): VerifyGate {
+  const idx = spec.indexOf("=");
+  if (idx <= 0 || idx === spec.length - 1) {
+    throw new Error(`Invalid --verify "${spec}". Expected "name=command".`);
+  }
+  return { name: spec.slice(0, idx).trim(), command: spec.slice(idx + 1).trim() };
+}
+
+function setGateCommand(gates: VerifyGate[], name: string, command: string): void {
+  const existing = gates.find((g) => g.name === name);
+  if (existing) {
+    existing.command = command;
+  } else {
+    gates.push({ name, command });
+  }
 }
 
 export function loadEnvDefaults(cwd = process.cwd()): void {
@@ -110,11 +138,16 @@ export function parseCliArgs(
     envAgent && VALID_AGENTS.has(envAgent) ? envAgent : "claude";
   let model: string | undefined = env.SANDFORGE_MODEL || undefined;
   let image = env.SANDFORGE_IMAGE || "sandforge:latest";
-  const gates: QualityGateCommands = {
-    lint: env.SANDFORGE_LINT || "npm run lint",
-    typecheck: env.SANDFORGE_TYPECHECK || "npm run typecheck",
-    tddTests: env.SANDFORGE_TEST || "npm test",
-  };
+
+  let verifyGates: VerifyGate[] = env.SANDFORGE_VERIFY_GATES
+    ? env.SANDFORGE_VERIFY_GATES.split(",").map((s) => parseVerifyPair(s.trim()))
+    : DEFAULT_VERIFY_GATES.map((g) => ({ ...g }));
+
+  if (env.SANDFORGE_LINT) setGateCommand(verifyGates, "lint", env.SANDFORGE_LINT);
+  if (env.SANDFORGE_TYPECHECK) setGateCommand(verifyGates, "typecheck", env.SANDFORGE_TYPECHECK);
+  if (env.SANDFORGE_TEST) setGateCommand(verifyGates, "tdd", env.SANDFORGE_TEST);
+
+  let customVerifyFromCli = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -132,12 +165,20 @@ export function parseCliArgs(
       model = argv[++i]!;
     } else if (arg === "--image" && argv[i + 1]) {
       image = argv[++i]!;
+    } else if (arg === "--verify" && argv[i + 1]) {
+      const gate = parseVerifyPair(argv[++i]!);
+      if (!customVerifyFromCli) {
+        verifyGates = [gate];
+        customVerifyFromCli = true;
+      } else {
+        setGateCommand(verifyGates, gate.name, gate.command);
+      }
     } else if (arg === "--lint" && argv[i + 1]) {
-      gates.lint = argv[++i]!;
+      setGateCommand(verifyGates, "lint", argv[++i]!);
     } else if (arg === "--typecheck" && argv[i + 1]) {
-      gates.typecheck = argv[++i]!;
+      setGateCommand(verifyGates, "typecheck", argv[++i]!);
     } else if (arg === "--test" && argv[i + 1]) {
-      gates.tddTests = argv[++i]!;
+      setGateCommand(verifyGates, "tdd", argv[++i]!);
     } else if (!arg.startsWith("-") && !target) {
       target = arg;
     } else {
@@ -149,7 +190,7 @@ export function parseCliArgs(
     throw new Error(USAGE);
   }
 
-  return { target, mergePolicy, agent, model, image, gates };
+  return { target, mergePolicy, agent, model, image, verifyGates };
 }
 
 export function formatRunReport(result: RunSandForgeResult): string {
@@ -158,7 +199,7 @@ export function formatRunReport(result: RunSandForgeResult): string {
   }
 
   return [
-    `SandForge run finished (container: ${result.state.container.status}, worktree: ${result.state.worktree.status}).`,
+    `SandForge (${result.state.container.status}, worktree ${result.state.worktree.status}):`,
     formatTaskTable(result.state.tasks),
   ].join("\n");
 }
@@ -210,7 +251,10 @@ async function main(): Promise<void> {
   loadEnvDefaults();
   const opts = parseCliArgs(process.argv.slice(2));
   const input = await loadInput(opts.target);
-  const agent = createCliAgentRunner(opts.agent, opts.model);
+  const agent = createCliAgentRunner(opts.agent, {
+    model: opts.model,
+    onStatus: (line) => console.log(`  ${ANSI.dim}${line}${ANSI.reset}`),
+  });
   const { mounts, env } = resolveHostAgentContainerConfig(opts.agent);
 
   const result = await runSandForge(
@@ -218,7 +262,7 @@ async function main(): Promise<void> {
       repoDir: process.cwd(),
       input,
       mergePolicy: opts.mergePolicy,
-      gates: opts.gates,
+      verifyGates: opts.verifyGates,
       branch: `sandforge/run-${Date.now()}`,
     },
     {
@@ -227,10 +271,12 @@ async function main(): Promise<void> {
       agent,
       onReviewTask:
         opts.mergePolicy === "user_review" ? promptUserReview : undefined,
+      onProgress: (msg) => console.log(msg),
     },
   );
 
-  console.log(formatRunReport(result));
+  const handoffPath = writeHandoffFile(result, { repoDir: process.cwd() });
+  console.log(`\n${formatRunReport(result)}\nHandoff: ${handoffPath}`);
   if (result.status === "blocked") {
     process.exitCode = 1;
   }

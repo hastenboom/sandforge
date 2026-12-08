@@ -30,7 +30,7 @@ test("happy path: input -> guard -> worktree -> container -> task gates -> user 
   assert.deepEqual(state.tasks[0]?.gates, {
     lint: "pass",
     typecheck: "pass",
-    tddTests: "pass",
+    tdd: "pass",
   });
   assert.equal(getTeardownStatus(state).ready, false);
 

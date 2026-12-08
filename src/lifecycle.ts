@@ -7,7 +7,7 @@
  * Combines Sandcastle's isolated Git worktree + container lifecycle with
  * SandForge's prompt-injection guard, task decomposition, quality gates
  * (lint, typecheck, TDD), dependency-aware failure recovery, manual task
- * discard, human-vs-auto merge policy, and explicit container teardown rules.
+ * discard, user-vs-auto merge policy, and explicit container teardown rules.
  */
 
 export type InputKind = "prompt" | "prd" | "github_issue";
@@ -21,7 +21,7 @@ export interface InputSource {
 export type PromptSafety = "unchecked" | "safe" | "injection_detected";
 export type WorktreeStatus = "none" | "ready" | "cleaned";
 export type ContainerStatus = "stopped" | "running" | "destroyed";
-export type MergePolicy = "human_review" | "auto_merge";
+export type MergePolicy = "user_review" | "auto_merge";
 export type GateStatus = "pending" | "pass" | "fail";
 export type FailureReason = "dependency_missing" | "isolated_bug" | null;
 
@@ -158,7 +158,7 @@ export function createInitialState(
       status: "stopped",
       sandboxHooksRan: false,
     },
-    mergePolicy: "human_review",
+    mergePolicy: "user_review",
     maxIterations: 2,
     tasks: [],
     mainCommits: ["initial-snapshot"],
@@ -474,7 +474,7 @@ export function reduce(
       }
       const msg = autoMerged.length
         ? `Merge policy switched to Auto-Merge. Automatically merged Task(s): ${autoMerged.join(", ")}.`
-        : `Merge policy switched to ${action.policy === "auto_merge" ? "Auto-Merge" : "Human Review"}.`;
+        : `Merge policy switched to ${action.policy === "auto_merge" ? "Auto-Merge" : "User Review"}.`;
       next.lastChange = {
         status: "ok",
         message: msg,
@@ -715,7 +715,7 @@ export function reduce(
       task.attempts += 1;
       if (task.attempts >= next.maxIterations) {
         task.status = "unfixable";
-        task.report = `Stopped after ${task.attempts} attempts: TDD assertion in Task ${task.id} conflicts with existing spec. Human intervention required.`;
+        task.report = `Stopped after ${task.attempts} attempts: TDD assertion in Task ${task.id} conflicts with existing spec. User intervention required.`;
         const msg = `Task ${task.id} hit max iterations (${next.maxIterations}) and could not be fixed. Generated failure report.`;
         next.lastChange = {
           status: "blocked",

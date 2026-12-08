@@ -103,7 +103,7 @@ export function parseCliArgs(
 ): CliOptions {
   let target: string | undefined;
   let mergePolicy: MergePolicy =
-    env.SANDFORGE_MERGE_POLICY === "auto_merge" ? "auto_merge" : "human_review";
+    env.SANDFORGE_MERGE_POLICY === "auto_merge" ? "auto_merge" : "user_review";
 
   const envAgent = env.SANDFORGE_AGENT as AgentKind | undefined;
   let agent: AgentKind =
@@ -226,7 +226,7 @@ async function main(): Promise<void> {
       sandbox: createDockerSandboxProvider({ image: opts.image, mounts, env }),
       agent,
       onReviewTask:
-        opts.mergePolicy === "human_review" ? promptUserReview : undefined,
+        opts.mergePolicy === "user_review" ? promptUserReview : undefined,
     },
   );
 

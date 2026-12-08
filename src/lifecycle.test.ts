@@ -20,7 +20,7 @@ function setupContainerWithTasks(
   return reduce(state, { type: "DECOMPOSE_TASKS", tasks });
 }
 
-test("happy path: input -> guard -> worktree -> container -> task gates -> human merge -> clean teardown", () => {
+test("happy path: input -> guard -> worktree -> container -> task gates -> user merge -> clean teardown", () => {
   let state = setupContainerWithTasks([
     { id: "A", title: "Tracer bullet: profile endpoint" },
   ]);

@@ -7,10 +7,12 @@
     "sandforge": "./src/cli.ts"
   },
   "scripts": {
+    "lint": "tsc --noEmit",
     "test": "node --test --experimental-strip-types \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "@types/node": "^26.6.11",
     "typescript": "^5.8.0"
   }
 }

@@ -175,7 +175,10 @@ export async function runSandForge(
   deps.worktree.createWorktree({ repoDir: options.repoDir, branch, worktreeDir });
   state = reduce(state, { type: "CREATE_WORKTREE", branch });
 
-  const sandbox = await deps.sandbox.start({ worktreeDir });
+  const sandbox = await deps.sandbox.start({
+    worktreeDir,
+    repoDir: options.repoDir,
+  });
   state = reduce(state, { type: "START_CONTAINER" });
 
   let runFailed = false;

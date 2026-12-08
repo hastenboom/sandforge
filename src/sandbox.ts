@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -15,6 +17,7 @@ export interface SandboxInstance {
 
 export interface StartSandboxOptions {
   worktreeDir: string;
+  repoDir?: string;
 }
 
 export interface SandboxProvider {
@@ -24,11 +27,14 @@ export interface SandboxProvider {
 export interface DockerSandboxOptions {
   image: string;
   containerWorkdir?: string;
+  mounts?: string[];
+  env?: Record<string, string>;
 }
 
 /**
  * Docker-based SandboxProvider mirroring Sandcastle's container isolation:
- * bind-mounts the isolated Git worktree into a fresh container and destroys it on teardown.
+ * bind-mounts the isolated Git worktree (and host .git metadata) into a fresh
+ * container and destroys it on teardown.
  */
 export function createDockerSandboxProvider(
   opts: DockerSandboxOptions,
@@ -36,19 +42,26 @@ export function createDockerSandboxProvider(
   const workdir = opts.containerWorkdir ?? "/workspace";
 
   return {
-    async start({ worktreeDir }) {
-      const { stdout } = await execFileAsync("docker", [
-        "run",
-        "-d",
-        "--rm",
-        "-v",
-        `${worktreeDir}:${workdir}`,
-        "-w",
-        workdir,
-        opts.image,
-        "sleep",
-        "infinity",
-      ]);
+    async start({ worktreeDir, repoDir }) {
+      const dockerArgs = ["run", "-d", "--rm", "-v", `${worktreeDir}:${workdir}`];
+
+      if (repoDir) {
+        const gitDir = join(repoDir, ".git");
+        if (existsSync(gitDir)) {
+          dockerArgs.push("-v", `${gitDir}:${gitDir}`);
+        }
+      }
+
+      for (const mount of opts.mounts ?? []) {
+        dockerArgs.push("-v", mount);
+      }
+      for (const [k, v] of Object.entries(opts.env ?? {})) {
+        dockerArgs.push("-e", `${k}=${v}`);
+      }
+
+      dockerArgs.push("-w", workdir, opts.image, "sleep", "infinity");
+
+      const { stdout } = await execFileAsync("docker", dockerArgs);
       const containerId = stdout.trim();
 
       return {

@@ -8,7 +8,7 @@ export type AgentKind = "claude" | "codex" | "antigravity";
 const AGENT_CLI_PREFIX: Record<AgentKind, string> = {
   claude: "claude -p --dangerously-skip-permissions",
   codex: "codex exec --dangerously-bypass-approvals-and-sandbox",
-  antigravity: "agy -p",
+  antigravity: "agy -p --dangerously-skip-permissions",
 };
 
 function shellQuote(value: string): string {

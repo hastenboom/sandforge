@@ -1,5 +1,7 @@
 #!/usr/bin/env -S node --experimental-strip-types
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { createCliAgentRunner, type AgentKind } from "./agent-adapter.ts";
@@ -34,7 +36,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
   let target: string | undefined;
   let mergePolicy: MergePolicy = "human_review";
   let agent: AgentKind = "claude";
-  let image = "node:22-bookworm";
+  let image = "sandforge:latest";
   const gates: QualityGateCommands = {
     lint: "npm run lint",
     typecheck: "npm run typecheck",
@@ -101,10 +103,41 @@ async function promptHumanReview(task: Task): Promise<"merge" | "discard"> {
   }
 }
 
+function resolveHostAgentContainerConfig(kind: AgentKind): {
+  mounts: string[];
+  env: Record<string, string>;
+} {
+  const home = homedir();
+  const mounts: string[] = [];
+  const env: Record<string, string> = {};
+
+  if (kind === "antigravity") {
+    const agyBin = join(home, ".local", "bin", "agy");
+    const geminiDir = join(home, ".gemini");
+    if (existsSync(agyBin)) mounts.push(`${agyBin}:/usr/local/bin/agy:ro`);
+    if (existsSync(geminiDir)) mounts.push(`${geminiDir}:/root/.gemini`);
+  } else if (kind === "claude") {
+    const claudeDir = join(home, ".claude");
+    if (existsSync(claudeDir)) mounts.push(`${claudeDir}:/root/.claude`);
+    if (process.env.ANTHROPIC_API_KEY) {
+      env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+    }
+  } else if (kind === "codex") {
+    const codexDir = join(home, ".codex");
+    if (existsSync(codexDir)) mounts.push(`${codexDir}:/root/.codex`);
+    if (process.env.OPENAI_API_KEY) {
+      env.OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+    }
+  }
+
+  return { mounts, env };
+}
+
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
   const input = await loadInput(opts.target);
   const agent = createCliAgentRunner(opts.agent);
+  const { mounts, env } = resolveHostAgentContainerConfig(opts.agent);
 
   const result = await runSandForge(
     {
@@ -115,7 +148,7 @@ async function main(): Promise<void> {
     },
     {
       worktree: gitWorktreeAdapter,
-      sandbox: createDockerSandboxProvider({ image: opts.image }),
+      sandbox: createDockerSandboxProvider({ image: opts.image, mounts, env }),
       agent,
       onReviewTask:
         opts.mergePolicy === "human_review" ? promptHumanReview : undefined,

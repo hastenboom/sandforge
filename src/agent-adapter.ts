@@ -52,16 +52,49 @@ function parseTaskSpecs(output: string): TaskSpec[] {
   throw new Error(`Agent decompose output did not contain a JSON task array: ${output}`);
 }
 
+interface UsageStats {
+  input_tokens?: number;
+  output_tokens?: number;
+  thinking_tokens?: number;
+  total_tokens?: number;
+}
+
 interface StreamJsonEvent {
+  // Claude stream-json fields
   type?: string;
   model?: string;
-  result?: string;
-  usage?: { input_tokens?: number; output_tokens?: number };
+  result?:
+    | string
+    | {
+        status?: string;
+        response?: string;
+        duration_seconds?: number;
+        usage?: UsageStats;
+      };
+  usage?: UsageStats;
   total_cost_usd?: number;
   message?: {
     model?: string;
     content?: Array<{ type?: string; name?: string; text?: string }>;
   };
+  // Antigravity (agy) stream-json fields
+  event?: string;
+  init?: { model?: string };
+  step_update?: {
+    step_type?: string;
+    state?: string;
+    tool_name?: string;
+    text_delta?: string;
+    usage?: UsageStats;
+  };
+}
+
+function formatUsage(usage: UsageStats, costUsd?: number): string {
+  const inTok = usage.input_tokens ?? 0;
+  const outTok = usage.output_tokens ?? 0;
+  const total = usage.total_tokens ? ` | total: ${usage.total_tokens}` : "";
+  const cost = typeof costUsd === "number" ? ` ($${costUsd.toFixed(4)})` : "";
+  return `[usage] in: ${inTok} | out: ${outTok}${total}${cost}`;
 }
 
 function processStreamLine(
@@ -73,6 +106,29 @@ function processStreamLine(
 
   try {
     const evt = JSON.parse(trimmed) as StreamJsonEvent;
+
+    // Antigravity (agy) stream-json schema
+    if (evt.event === "init" && evt.init?.model) {
+      onStatus?.(`[model] ${evt.init.model}`);
+    }
+    if (evt.event === "step_update" && evt.step_update) {
+      const su = evt.step_update;
+      if (su.tool_name) {
+        onStatus?.(`[tool] ${su.tool_name}`);
+      } else if (su.step_type && su.step_type !== "agent_response" && su.step_type !== "user_input") {
+        onStatus?.(`[step] ${su.step_type} (${su.state ?? "ACTIVE"})`);
+      }
+    }
+    if (evt.event === "result" && evt.result && typeof evt.result === "object") {
+      if (evt.result.usage) {
+        onStatus?.(formatUsage(evt.result.usage));
+      }
+      if (typeof evt.result.response === "string") {
+        return { finalResult: evt.result.response };
+      }
+    }
+
+    // Claude stream-json schema
     if (evt.type === "system" && evt.model) {
       onStatus?.(`[model] ${evt.model}`);
     }
@@ -90,13 +146,7 @@ function processStreamLine(
     }
     if (evt.type === "result") {
       if (evt.usage) {
-        const inTok = evt.usage.input_tokens ?? 0;
-        const outTok = evt.usage.output_tokens ?? 0;
-        const cost =
-          typeof evt.total_cost_usd === "number"
-            ? ` ($${evt.total_cost_usd.toFixed(4)})`
-            : "";
-        onStatus?.(`[usage] in: ${inTok} tokens | out: ${outTok} tokens${cost}`);
+        onStatus?.(formatUsage(evt.usage, evt.total_cost_usd));
       }
       if (typeof evt.result === "string") {
         return { finalResult: evt.result };

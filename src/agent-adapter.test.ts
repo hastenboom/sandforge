@@ -105,3 +105,34 @@ test("createCliAgentRunner extracts JSON task array even when surrounding prose 
 
   assert.deepEqual(tasks, [{ id: "A", title: "Add sum" }]);
 });
+
+test("createCliAgentRunner parses agy stream-json events (init, step_update, result)", async () => {
+  const agyStream = [
+    JSON.stringify({ event: "init", init: { model: "Gemini 4 Hydrogen (Medium)", tools: ["run_command"] } }),
+    JSON.stringify({ event: "step_update", step_update: { step_type: "tool_call", tool_name: "write_to_file" } }),
+    JSON.stringify({
+      event: "result",
+      result: {
+        status: "SUCCESS",
+        response: '[{"id":"A","title":"Implement sum","dependsOn":[]}]',
+        duration_seconds: 5.0,
+        usage: { input_tokens: 9972, output_tokens: 797, total_tokens: 10769 },
+      },
+    }),
+  ].join("\n");
+
+  const statusLines: string[] = [];
+  const { sandbox } = makeFakeSandbox(agyStream);
+  const agent = createCliAgentRunner("antigravity", {
+    onStatus: (line) => statusLines.push(line),
+  });
+
+  const tasks = await agent.decompose(
+    { kind: "prompt", label: "Test", content: "Add sum" },
+    sandbox,
+  );
+
+  assert.deepEqual(tasks, [{ id: "A", title: "Implement sum", dependsOn: [] }]);
+  assert.ok(statusLines.some((l) => l.includes("Gemini 4 Hydrogen (Medium)")));
+  assert.ok(statusLines.some((l) => l.includes("9972") && l.includes("797")));
+});

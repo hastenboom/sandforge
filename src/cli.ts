@@ -19,6 +19,7 @@ export interface CliOptions {
   target: string;
   mergePolicy: MergePolicy;
   agent: AgentKind;
+  model?: string;
   image: string;
   gates: QualityGateCommands;
 }
@@ -30,12 +31,13 @@ const VALID_AGENTS: ReadonlySet<AgentKind> = new Set([
 ]);
 
 const USAGE =
-  "Usage: sandforge <prompt|prd-file|github-issue-url> [--auto-merge] [--agent claude|codex|antigravity] [--image <docker-image>] [--lint <cmd>] [--typecheck <cmd>] [--test <cmd>]";
+  "Usage: sandforge <prompt|prd-file|github-issue-url> [--auto-merge] [--agent claude|codex|antigravity] [--model <name>] [--image <docker-image>] [--lint <cmd>] [--typecheck <cmd>] [--test <cmd>]";
 
 export function parseCliArgs(argv: string[]): CliOptions {
   let target: string | undefined;
   let mergePolicy: MergePolicy = "human_review";
   let agent: AgentKind = "claude";
+  let model: string | undefined;
   let image = "sandforge:latest";
   const gates: QualityGateCommands = {
     lint: "npm run lint",
@@ -53,6 +55,8 @@ export function parseCliArgs(argv: string[]): CliOptions {
         throw new Error(`Unknown agent "${candidate}". Expected one of: claude, codex, antigravity.`);
       }
       agent = candidate;
+    } else if (arg === "--model" && argv[i + 1]) {
+      model = argv[++i]!;
     } else if (arg === "--image" && argv[i + 1]) {
       image = argv[++i]!;
     } else if (arg === "--lint" && argv[i + 1]) {
@@ -72,7 +76,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     throw new Error(USAGE);
   }
 
-  return { target, mergePolicy, agent, image, gates };
+  return { target, mergePolicy, agent, model, image, gates };
 }
 
 export function formatRunReport(result: RunSandForgeResult): string {
@@ -136,7 +140,7 @@ function resolveHostAgentContainerConfig(kind: AgentKind): {
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
   const input = await loadInput(opts.target);
-  const agent = createCliAgentRunner(opts.agent);
+  const agent = createCliAgentRunner(opts.agent, opts.model);
   const { mounts, env } = resolveHostAgentContainerConfig(opts.agent);
 
   const result = await runSandForge(
@@ -145,6 +149,7 @@ async function main(): Promise<void> {
       input,
       mergePolicy: opts.mergePolicy,
       gates: opts.gates,
+      branch: `sandforge/run-${Date.now()}`,
     },
     {
       worktree: gitWorktreeAdapter,

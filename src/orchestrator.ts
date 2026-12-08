@@ -152,7 +152,8 @@ export async function runSandForge(
   deps: OrchestratorDeps,
 ): Promise<RunSandForgeResult> {
   const branch = options.branch ?? "sandforge/run-01";
-  const worktreeDir = join(options.repoDir, ".sandforge", "worktrees", "run-01");
+  const worktreeName = branch.replace(/[^a-zA-Z0-9._-]+/g, "-");
+  const worktreeDir = join(options.repoDir, ".sandforge", "worktrees", worktreeName);
 
   const scan = scanInput(options.input);
   let state = createInitialState({

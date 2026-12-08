@@ -31,6 +31,17 @@ export interface DockerSandboxOptions {
   env?: Record<string, string>;
 }
 
+const PROXY_ENV_KEYS = [
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+] as const;
+
 /**
  * Docker-based SandboxProvider mirroring Sandcastle's container isolation:
  * bind-mounts the isolated Git worktree (and host .git metadata) into a fresh
@@ -50,6 +61,24 @@ export function createDockerSandboxProvider(
         if (existsSync(gitDir)) {
           dockerArgs.push("-v", `${gitDir}:${gitDir}`);
         }
+        const nodeModulesDir = join(repoDir, "node_modules");
+        if (existsSync(nodeModulesDir)) {
+          dockerArgs.push("-v", `${nodeModulesDir}:${workdir}/node_modules:ro`);
+        }
+      }
+
+      let needsHostNetwork = false;
+      for (const key of PROXY_ENV_KEYS) {
+        const val = process.env[key];
+        if (val) {
+          dockerArgs.push("-e", `${key}=${val}`);
+          if (/127\.0\.0\.1|localhost/i.test(val)) {
+            needsHostNetwork = true;
+          }
+        }
+      }
+      if (needsHostNetwork) {
+        dockerArgs.push("--network=host");
       }
 
       for (const mount of opts.mounts ?? []) {

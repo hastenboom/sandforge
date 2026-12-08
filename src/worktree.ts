@@ -45,14 +45,22 @@ export function mergeBranch(opts: MergeBranchOptions): void {
  * Removes the Git worktree and deletes its temporary branch.
  */
 export function removeWorktree(spec: WorktreeSpec): void {
-  execFileSync("git", ["worktree", "remove", "--force", spec.worktreeDir], {
-    cwd: spec.repoDir,
-    stdio: "pipe",
-  });
-  execFileSync("git", ["branch", "-D", spec.branch], {
-    cwd: spec.repoDir,
-    stdio: "pipe",
-  });
+  try {
+    execFileSync("git", ["worktree", "remove", "--force", spec.worktreeDir], {
+      cwd: spec.repoDir,
+      stdio: "pipe",
+    });
+  } catch {
+    // Worktree directory may not exist if creation failed early
+  }
+  try {
+    execFileSync("git", ["branch", "-D", spec.branch], {
+      cwd: spec.repoDir,
+      stdio: "pipe",
+    });
+  } catch {
+    // Branch may not exist in an unborn repo or if creation failed early
+  }
 }
 
 export const gitWorktreeAdapter: WorktreeAdapter = {

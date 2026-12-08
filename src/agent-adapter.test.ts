@@ -22,7 +22,7 @@ test("createCliAgentRunner decomposes input via claude, codex, or antigravity CL
   for (const [kind, expectedBin] of [
     ["claude", "claude --dangerously-skip-permissions -p"],
     ["codex", "codex exec"],
-    ["antigravity", "agy --dangerously-skip-permissions -p"],
+    ["antigravity", "agy --dangerously-skip-permissions --model 'Gemini 4 Hydrogen (Medium)' -p"],
   ] as const) {
     const { commands, sandbox } = makeFakeSandbox(jsonReply);
     const agent = createCliAgentRunner(kind);

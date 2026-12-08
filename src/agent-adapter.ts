@@ -5,19 +5,17 @@ import type { SandboxInstance } from "./sandbox.ts";
 
 export type AgentKind = "claude" | "codex" | "antigravity";
 
-const AGENT_CLI_PREFIX: Record<AgentKind, string> = {
-  claude: "claude --dangerously-skip-permissions -p",
-  codex: "codex exec --dangerously-bypass-approvals-and-sandbox",
-  antigravity: "agy --dangerously-skip-permissions -p",
-};
-
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function buildCommand(kind: AgentKind, prompt: string, model?: string): string {
   const modelFlag = model ? ` --model ${shellQuote(model)}` : "";
-  return `${AGENT_CLI_PREFIX[kind]}${modelFlag} ${shellQuote(prompt)}`;
+  if (kind === "codex") {
+    return `codex exec --dangerously-bypass-approvals-and-sandbox${modelFlag} ${shellQuote(prompt)}`;
+  }
+  const bin = kind === "claude" ? "claude" : "agy";
+  return `${bin} --dangerously-skip-permissions${modelFlag} -p ${shellQuote(prompt)}`;
 }
 
 function parseTaskSpecs(output: string): TaskSpec[] {

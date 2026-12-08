@@ -25,17 +25,31 @@ function buildCommand(kind: AgentKind, prompt: string, model?: string): string {
 
 function parseTaskSpecs(output: string): TaskSpec[] {
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(output);
-  const rawJson = (fenced ? fenced[1]! : output).trim();
-  const start = rawJson.indexOf("[");
-  const end = rawJson.lastIndexOf("]");
-  if (start === -1 || end === -1) {
-    throw new Error(`Agent decompose output did not contain a JSON task array: ${output}`);
+  const candidateText = (fenced ? fenced[1]! : output).trim();
+
+  // Scan bracket-matched substrings so surrounding prose with `[...]` doesn't break JSON.parse
+  for (let i = 0; i < candidateText.length; i += 1) {
+    if (candidateText[i] !== "[") continue;
+    for (let j = candidateText.length - 1; j > i; j -= 1) {
+      if (candidateText[j] !== "]") continue;
+      try {
+        const parsed = JSON.parse(candidateText.slice(i, j + 1)) as unknown;
+        if (
+          Array.isArray(parsed) &&
+          parsed.length > 0 &&
+          typeof parsed[0] === "object" &&
+          parsed[0] !== null &&
+          "id" in parsed[0]
+        ) {
+          return parsed as TaskSpec[];
+        }
+      } catch {
+        // Keep searching for the valid JSON task array
+      }
+    }
   }
-  const parsed = JSON.parse(rawJson.slice(start, end + 1)) as TaskSpec[];
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error("Agent decompose returned an empty task list.");
-  }
-  return parsed;
+
+  throw new Error(`Agent decompose output did not contain a JSON task array: ${output}`);
 }
 
 interface StreamJsonEvent {

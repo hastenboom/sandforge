@@ -91,3 +91,17 @@ test("createCliAgentRunner parses stream-json events for usage status and final 
   assert.ok(statusLines.some((l) => l.includes("read_file")));
   assert.ok(statusLines.some((l) => l.includes("1200") && l.includes("340")));
 });
+
+test("createCliAgentRunner extracts JSON task array even when surrounding prose contains brackets", async () => {
+  const noisyOutput =
+    'Here is the plan [1/1]:\n[{"id":"A","title":"Add sum"}]\nDone [verified].';
+  const { sandbox } = makeFakeSandbox(noisyOutput);
+  const agent = createCliAgentRunner("antigravity");
+
+  const tasks = await agent.decompose(
+    { kind: "prompt", label: "Test", content: "Add sum" },
+    sandbox,
+  );
+
+  assert.deepEqual(tasks, [{ id: "A", title: "Add sum" }]);
+});

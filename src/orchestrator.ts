@@ -22,7 +22,7 @@ export interface QualityGateCommands {
 }
 
 export interface AgentRunner {
-  decompose(input: RawInput): Promise<TaskSpec[]>;
+  decompose(input: RawInput, sandbox?: SandboxInstance): Promise<TaskSpec[]>;
   implementTask(task: Task, sandbox: SandboxInstance): Promise<void>;
   fixTask(task: Task, failureOutput: string, sandbox: SandboxInstance): Promise<void>;
 }
@@ -180,7 +180,7 @@ export async function runSandForge(
 
   let runFailed = false;
   try {
-    const specs = await deps.agent.decompose(options.input);
+    const specs = await deps.agent.decompose(options.input, sandbox);
     state = reduce(state, { type: "DECOMPOSE_TASKS", tasks: specs });
 
     for (const spec of specs) {

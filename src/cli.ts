@@ -2,11 +2,11 @@
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
+import { createCliAgentRunner, type AgentKind } from "./agent-adapter.ts";
 import { loadInput } from "./input-loader.ts";
 import type { MergePolicy, Task } from "./lifecycle.ts";
 import {
   runSandForge,
-  type AgentRunner,
   type QualityGateCommands,
   type RunSandForgeResult,
 } from "./orchestrator.ts";
@@ -16,16 +16,24 @@ import { gitWorktreeAdapter } from "./worktree.ts";
 export interface CliOptions {
   target: string;
   mergePolicy: MergePolicy;
+  agent: AgentKind;
   image: string;
   gates: QualityGateCommands;
 }
 
+const VALID_AGENTS: ReadonlySet<AgentKind> = new Set([
+  "claude",
+  "codex",
+  "antigravity",
+]);
+
 const USAGE =
-  "Usage: sandforge <prompt|prd-file|github-issue-url> [--auto-merge] [--image <docker-image>] [--lint <cmd>] [--typecheck <cmd>] [--test <cmd>]";
+  "Usage: sandforge <prompt|prd-file|github-issue-url> [--auto-merge] [--agent claude|codex|antigravity] [--image <docker-image>] [--lint <cmd>] [--typecheck <cmd>] [--test <cmd>]";
 
 export function parseCliArgs(argv: string[]): CliOptions {
   let target: string | undefined;
   let mergePolicy: MergePolicy = "human_review";
+  let agent: AgentKind = "claude";
   let image = "node:22-bookworm";
   const gates: QualityGateCommands = {
     lint: "npm run lint",
@@ -37,6 +45,12 @@ export function parseCliArgs(argv: string[]): CliOptions {
     const arg = argv[i]!;
     if (arg === "--auto-merge") {
       mergePolicy = "auto_merge";
+    } else if (arg === "--agent" && argv[i + 1]) {
+      const candidate = argv[++i]! as AgentKind;
+      if (!VALID_AGENTS.has(candidate)) {
+        throw new Error(`Unknown agent "${candidate}". Expected one of: claude, codex, antigravity.`);
+      }
+      agent = candidate;
     } else if (arg === "--image" && argv[i + 1]) {
       image = argv[++i]!;
     } else if (arg === "--lint" && argv[i + 1]) {
@@ -56,7 +70,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     throw new Error(USAGE);
   }
 
-  return { target, mergePolicy, image, gates };
+  return { target, mergePolicy, agent, image, gates };
 }
 
 export function formatRunReport(result: RunSandForgeResult): string {
@@ -90,15 +104,7 @@ async function promptHumanReview(task: Task): Promise<"merge" | "discard"> {
 async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
   const input = await loadInput(opts.target);
-
-  // Placeholder until a concrete AI agent adapter (e.g. Claude Code / Codex) is wired
-  const agent: AgentRunner = {
-    async decompose(raw) {
-      return [{ id: "A", title: raw.label }];
-    },
-    async implementTask() {},
-    async fixTask() {},
-  };
+  const agent = createCliAgentRunner(opts.agent);
 
   const result = await runSandForge(
     {

@@ -204,6 +204,45 @@ export function formatRunReport(result: RunSandForgeResult): string {
   ].join("\n");
 }
 
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+function createStatusSpinner() {
+  let frame = 0;
+  let text = "";
+  let timer: ReturnType<typeof setInterval> | undefined;
+
+  const render = () => {
+    if (!stdout.isTTY || !text) return;
+    const icon = SPINNER_FRAMES[frame % SPINNER_FRAMES.length]!;
+    frame += 1;
+    stdout.write(`\r\x1b[K${ANSI.green}${icon}${ANSI.reset} ${text}`);
+  };
+
+  return {
+    setStatus(nextText: string) {
+      text = nextText;
+      if (!stdout.isTTY) return;
+      if (!timer) {
+        timer = setInterval(render, 80);
+      }
+      render();
+    },
+    log(line: string) {
+      if (stdout.isTTY) stdout.write("\r\x1b[K");
+      console.log(line);
+      if (stdout.isTTY && text) render();
+    },
+    stop() {
+      if (timer) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      text = "";
+      if (stdout.isTTY) stdout.write("\r\x1b[K");
+    },
+  };
+}
+
 async function promptUserReview(task: Task): Promise<"merge" | "discard"> {
   console.log(`\n${formatTaskTable([task])}`);
   const rl = createInterface({ input: stdin, output: stdout });
@@ -251,29 +290,57 @@ async function main(): Promise<void> {
   loadEnvDefaults();
   const opts = parseCliArgs(process.argv.slice(2));
   const input = await loadInput(opts.target);
+  const spinner = createStatusSpinner();
+  let activeModel = opts.model ?? "";
+
   const agent = createCliAgentRunner(opts.agent, {
     model: opts.model,
-    onStatus: (line) => console.log(`  ${ANSI.dim}${line}${ANSI.reset}`),
+    onStatus(line) {
+      if (line.startsWith("[model] ")) {
+        activeModel = line.slice("[model] ".length);
+        spinner.setStatus(`${activeModel} · thinking...`);
+      } else if (line.startsWith("[usage] ")) {
+        spinner.log(`  ${ANSI.dim}${line}${ANSI.reset}`);
+      } else {
+        const prefix = activeModel ? `${activeModel} · ` : "";
+        spinner.setStatus(`${prefix}${line}`);
+      }
+    },
   });
   const { mounts, env } = resolveHostAgentContainerConfig(opts.agent);
 
-  const result = await runSandForge(
-    {
-      repoDir: process.cwd(),
-      input,
-      mergePolicy: opts.mergePolicy,
-      verifyGates: opts.verifyGates,
-      branch: `sandforge/run-${Date.now()}`,
-    },
-    {
-      worktree: gitWorktreeAdapter,
-      sandbox: createDockerSandboxProvider({ image: opts.image, mounts, env }),
-      agent,
-      onReviewTask:
-        opts.mergePolicy === "user_review" ? promptUserReview : undefined,
-      onProgress: (msg) => console.log(msg),
-    },
-  );
+  let result: RunSandForgeResult;
+  try {
+    result = await runSandForge(
+      {
+        repoDir: process.cwd(),
+        input,
+        mergePolicy: opts.mergePolicy,
+        verifyGates: opts.verifyGates,
+        branch: `sandforge/run-${Date.now()}`,
+      },
+      {
+        worktree: gitWorktreeAdapter,
+        sandbox: createDockerSandboxProvider({ image: opts.image, mounts, env }),
+        agent,
+        onReviewTask:
+          opts.mergePolicy === "user_review"
+            ? async (task) => {
+                spinner.stop();
+                return promptUserReview(task);
+              }
+            : undefined,
+        onProgress(msg) {
+          spinner.setStatus(msg);
+          if (!msg.includes("running ")) {
+            spinner.log(msg);
+          }
+        },
+      },
+    );
+  } finally {
+    spinner.stop();
+  }
 
   const handoffPath = writeHandoffFile(result, { repoDir: process.cwd() });
   console.log(`\n${formatRunReport(result)}\nHandoff: ${handoffPath}`);

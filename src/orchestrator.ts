@@ -4,7 +4,7 @@ import {
   createInitialState,
   findTask,
   getTeardownStatus,
-  getWaitingTasks,
+  isTerminalTask,
   reduce,
   type MergePolicy,
   type SandForgeState,
@@ -63,15 +63,16 @@ async function runVerifyGates(
   sandbox: SandboxInstance,
   gates: VerifyGate[],
   onProgress?: (message: string) => void,
+  prefix = "",
 ): Promise<{ passed: boolean; failedGate?: string; output: string }> {
   for (const gate of gates) {
-    onProgress?.(`  [Verify Gate] running ${gate.name}...`);
+    onProgress?.(`${prefix}[Verify Gate] running ${gate.name}...`);
     const res = await sandbox.exec(gate.command);
     if (res.exitCode !== 0) {
-      onProgress?.(`  [Verify Gate] ${gate.name} FAILED`);
+      onProgress?.(`${prefix}[Verify Gate] ${gate.name} FAILED`);
       return { passed: false, failedGate: gate.name, output: res.output };
     }
-    onProgress?.(`  [Verify Gate] ${gate.name} passed`);
+    onProgress?.(`${prefix}[Verify Gate] ${gate.name} passed`);
   }
   return { passed: true, output: "" };
 }
@@ -92,98 +93,81 @@ async function reviewIfReady(
   });
 }
 
-async function executeAndRecoverTask(
-  initialState: SandForgeState,
-  taskId: string,
-  taskIndexLabel: string,
+interface TaskWaveOutcome {
+  taskId: string;
+  taskBranch: string;
+  taskWorktreeDir: string;
+  taskSandbox: SandboxInstance;
+  attempts: number;
+  passed: boolean;
+  failedGate?: string;
+}
+
+async function runTaskInIsolatedSandbox(
+  task: Task,
   baseBranch: string,
   repoDir: string,
-  worktree: WorktreeAdapter,
-  sandbox: SandboxInstance,
+  maxIterations: number,
   gates: VerifyGate[],
-  agent: AgentRunner,
-  onReviewTask?: (task: Task) => Promise<"merge" | "discard">,
-  onProgress?: (message: string) => void,
-): Promise<SandForgeState> {
-  let state = initialState;
-  const task = findTask(state, taskId)!;
+  deps: OrchestratorDeps,
+): Promise<TaskWaveOutcome> {
   const taskBranch = `${baseBranch}-task-${task.id}`;
+  const safeName = taskBranch.replace(/[^a-zA-Z0-9._-]+/g, "-");
+  const taskWorktreeDir = join(repoDir, ".sandforge", "worktrees", safeName);
 
-  onProgress?.(`${taskIndexLabel} Task ${task.id}: ${task.title}`);
-  await sandbox.exec(`git checkout -B ${taskBranch}`);
-  await agent.implementTask(task, sandbox);
-  let gateResult = await runVerifyGates(sandbox, gates, onProgress);
+  deps.worktree.createWorktree({
+    repoDir,
+    branch: taskBranch,
+    worktreeDir: taskWorktreeDir,
+  });
+  const taskSandbox = await deps.sandbox.start({
+    worktreeDir: taskWorktreeDir,
+    repoDir,
+  });
 
-  const depsSatisfied = areDependenciesSatisfied(state, task);
-  const outcome = !gateResult.passed && depsSatisfied ? "isolated_bug" : undefined;
+  const prefix = `[Task ${task.id}] `;
+  deps.onProgress?.(`${prefix}${task.title}`);
 
-  if (task.status === "waiting_dependency") {
-    state = reduce(state, {
-      type: "ANALYZE_AND_RECOVER",
-      taskId: task.id,
-      fixSucceeds: gateResult.passed,
-      failedGate: gateResult.failedGate,
-    });
-  } else {
-    state = reduce(state, {
-      type: "RUN_TASK",
-      taskId: task.id,
-      outcome,
-      failedGate: gateResult.failedGate,
-    });
+  let attempts = 1;
+  await deps.agent.implementTask(task, taskSandbox);
+  let gateResult = await runVerifyGates(taskSandbox, gates, deps.onProgress, prefix);
+
+  while (!gateResult.passed && attempts < maxIterations) {
+    attempts += 1;
+    deps.onProgress?.(`${prefix}Verify Gate (${gateResult.failedGate ?? "unknown"}) failed; fixing (attempt ${attempts}/${maxIterations})...`);
+    await deps.agent.fixTask(task, gateResult.output, taskSandbox);
+    gateResult = await runVerifyGates(taskSandbox, gates, deps.onProgress, prefix);
   }
 
-  let updated = findTask(state, taskId)!;
-  if (updated.status === "failed" && updated.failureReason === "dependency_missing") {
-    onProgress?.(`  Task ${task.id} deferred (waiting on dependency ${task.dependsOn.join(", ")})`);
-    state = reduce(state, { type: "ANALYZE_AND_RECOVER", taskId: updated.id });
-    updated = findTask(state, taskId)!;
-  }
+  return {
+    taskId: task.id,
+    taskBranch,
+    taskWorktreeDir,
+    taskSandbox,
+    attempts,
+    passed: gateResult.passed,
+    failedGate: gateResult.failedGate,
+  };
+}
 
-  while (updated.status === "failed") {
-    onProgress?.(`  Task ${task.id} failed Verify Gate (${gateResult.failedGate ?? "unknown"}); attempting fix...`);
-    await agent.fixTask(updated, gateResult.output, sandbox);
-    gateResult = await runVerifyGates(sandbox, gates, onProgress);
-    state = reduce(state, {
-      type: "ANALYZE_AND_RECOVER",
-      taskId: updated.id,
-      fixSucceeds: gateResult.passed,
-      failedGate: gateResult.failedGate,
-    });
-    updated = findTask(state, taskId)!;
-  }
-
-  state = await reviewIfReady(state, updated.id, onReviewTask);
-  const finalTask = findTask(state, taskId)!;
-
-  if (finalTask.status === "merged") {
-    const commitMsg = shellQuote(`feat(${finalTask.id}): ${finalTask.title}`);
-    await sandbox.exec(
-      `git add -A && (git diff --cached --quiet || git commit -m ${commitMsg})`,
-    );
-    worktree.mergeBranch({ repoDir, branch: taskBranch });
-    await sandbox.exec(`git checkout ${baseBranch}`);
-    await sandbox.exec(`git merge --ff-only ${taskBranch}`);
-    onProgress?.(`  Task ${task.id} merged to main.`);
-  } else {
-    await sandbox.exec(`git reset --hard HEAD`);
-    await sandbox.exec(`git checkout ${baseBranch}`);
-    onProgress?.(`  Task ${task.id} finished with status: ${finalTask.status}.`);
-  }
-
-  return state;
+function hasFailedDependency(state: SandForgeState, task: Task): boolean {
+  return task.dependsOn.some((depId) => {
+    const dep = findTask(state, depId);
+    return dep !== undefined && (dep.status === "discarded" || dep.status === "unfixable");
+  });
 }
 
 /**
  * Orchestrates a full SandForge run:
  * input safety scan -> isolated Git worktree -> sandbox container ->
- * task decomposition & Verify Gate execution -> per-task commit/merge -> teardown.
+ * dependency-ordered parallel task waves -> per-task commit/merge -> teardown.
  */
 export async function runSandForge(
   options: RunSandForgeOptions,
   deps: OrchestratorDeps,
 ): Promise<RunSandForgeResult> {
   const verifyGates = options.verifyGates ?? DEFAULT_VERIFY_GATES;
+  const maxIterations = options.maxIterations ?? 2;
   const branch = options.branch ?? "sandforge/run-01";
   const worktreeName = branch.replace(/[^a-zA-Z0-9._-]+/g, "-");
   const worktreeDir = join(options.repoDir, ".sandforge", "worktrees", worktreeName);
@@ -192,7 +176,7 @@ export async function runSandForge(
   const scan = scanInput(options.input);
   let state = createInitialState({
     mergePolicy: options.mergePolicy,
-    maxIterations: options.maxIterations ?? 2,
+    maxIterations,
   });
 
   state = reduce(state, {
@@ -208,12 +192,12 @@ export async function runSandForge(
     return { status: "blocked", state, findings: scan.findings };
   }
 
-  deps.onProgress?.(`[2/4] Creating isolated Git worktree (${branch})...`);
+  deps.onProgress?.(`[2/4] Creating base Git worktree (${branch})...`);
   deps.worktree.createWorktree({ repoDir: options.repoDir, branch, worktreeDir });
   state = reduce(state, { type: "CREATE_WORKTREE", branch });
 
-  deps.onProgress?.("[3/4] Starting Docker sandbox container...");
-  const sandbox = await deps.sandbox.start({
+  deps.onProgress?.("[3/4] Starting decomposition sandbox...");
+  const decomposeSandbox = await deps.sandbox.start({
     worktreeDir,
     repoDir: options.repoDir,
   });
@@ -222,72 +206,96 @@ export async function runSandForge(
   let runFailed = false;
   try {
     deps.onProgress?.("[4/4] Decomposing requirements inside container...");
-    const specs = await deps.agent.decompose(options.input, sandbox);
+    const specs = await deps.agent.decompose(options.input, decomposeSandbox);
     state = reduce(state, {
       type: "DECOMPOSE_TASKS",
       tasks: specs,
       gateNames: verifyGates.map((g) => g.name),
     });
 
-    for (let i = 0; i < specs.length; i += 1) {
-      const spec = specs[i]!;
-      state = await executeAndRecoverTask(
-        state,
-        spec.id,
-        `[${i + 1}/${specs.length}]`,
-        branch,
-        options.repoDir,
-        deps.worktree,
-        sandbox,
-        verifyGates,
-        deps.agent,
-        deps.onReviewTask,
-        deps.onProgress,
-      );
-    }
+    await decomposeSandbox.destroy();
+    deps.worktree.removeWorktree({ repoDir: options.repoDir, worktreeDir, branch });
 
-    // Re-evaluate waiting_dependency tasks once their dependencies have settled
-    let madeProgress = true;
-    while (madeProgress) {
-      madeProgress = false;
-      for (const wt of getWaitingTasks(state)) {
-        if (!areDependenciesSatisfied(state, wt)) {
-          const prevStatus = wt.status;
-          state = reduce(state, { type: "ANALYZE_AND_RECOVER", taskId: wt.id });
-          if (findTask(state, wt.id)?.status !== prevStatus) {
-            madeProgress = true;
-          }
-          continue;
+    // Execute ready tasks in parallel waves until all tasks are terminal or blocked
+    while (true) {
+      // Mark tasks whose dependency was discarded/unfixable as unfixable immediately
+      for (const t of state.tasks) {
+        if (!isTerminalTask(t) && hasFailedDependency(state, t)) {
+          state = reduce(state, { type: "RUN_TASK", taskId: t.id });
+          state = reduce(state, { type: "ANALYZE_AND_RECOVER", taskId: t.id });
         }
-        state = await executeAndRecoverTask(
-          state,
-          wt.id,
-          "[retry]",
-          branch,
-          options.repoDir,
-          deps.worktree,
-          sandbox,
-          verifyGates,
-          deps.agent,
-          deps.onReviewTask,
-          deps.onProgress,
-        );
-        madeProgress = true;
+      }
+
+      const readyWave = state.tasks.filter(
+        (t) => t.status === "pending" && areDependenciesSatisfied(state, t),
+      );
+      if (readyWave.length === 0) break;
+
+      deps.onProgress?.(
+        `Running ${readyWave.length} task(s) in parallel: ${readyWave.map((t) => t.id).join(", ")}`,
+      );
+
+      const waveOutcomes = await Promise.all(
+        readyWave.map((t) =>
+          runTaskInIsolatedSandbox(t, branch, options.repoDir, maxIterations, verifyGates, deps),
+        ),
+      );
+
+      for (const outcome of waveOutcomes) {
+        try {
+          state = reduce(state, {
+            type: "RUN_TASK",
+            taskId: outcome.taskId,
+            outcome: outcome.passed ? undefined : "isolated_bug",
+            failedGate: outcome.failedGate,
+          });
+
+          for (let attempt = 1; attempt < outcome.attempts; attempt += 1) {
+            const isLast = attempt === outcome.attempts - 1;
+            state = reduce(state, {
+              type: "ANALYZE_AND_RECOVER",
+              taskId: outcome.taskId,
+              fixSucceeds: isLast ? outcome.passed : false,
+              failedGate: outcome.failedGate,
+            });
+          }
+
+          state = await reviewIfReady(state, outcome.taskId, deps.onReviewTask);
+          const finalTask = findTask(state, outcome.taskId)!;
+
+          if (finalTask.status === "merged") {
+            const commitMsg = shellQuote(`feat(${finalTask.id}): ${finalTask.title}`);
+            await outcome.taskSandbox.exec(
+              `git add -A && (git diff --cached --quiet || git commit -m ${commitMsg})`,
+            );
+            deps.worktree.mergeBranch({
+              repoDir: options.repoDir,
+              branch: outcome.taskBranch,
+            });
+            deps.onProgress?.(`[Task ${finalTask.id}] merged to main.`);
+          } else {
+            deps.onProgress?.(`[Task ${finalTask.id}] finished: ${finalTask.status}.`);
+          }
+        } finally {
+          await outcome.taskSandbox.destroy();
+          deps.worktree.removeWorktree({
+            repoDir: options.repoDir,
+            worktreeDir: outcome.taskWorktreeDir,
+            branch: outcome.taskBranch,
+          });
+        }
       }
     }
   } catch (err) {
     runFailed = true;
+    await decomposeSandbox.destroy().catch(() => {});
+    deps.worktree.removeWorktree({ repoDir: options.repoDir, worktreeDir, branch });
     throw err;
   } finally {
-    if (runFailed || getTeardownStatus(state).ready) {
-      deps.onProgress?.("Tearing down Docker container and Git worktree...");
-      await sandbox.destroy();
-      deps.worktree.removeWorktree({ repoDir: options.repoDir, worktreeDir, branch });
+    if (!runFailed && getTeardownStatus(state).ready) {
+      state = reduce(state, { type: "TEARDOWN_SANDBOX" });
     }
   }
 
-  if (getTeardownStatus(state).ready) {
-    state = reduce(state, { type: "TEARDOWN_SANDBOX" });
-  }
   return { status: "completed", state };
 }

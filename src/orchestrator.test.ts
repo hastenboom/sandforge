@@ -121,17 +121,17 @@ test("runSandForge runs tasks through custom Verify Gates, commits per merged ta
   assert.ok(progress.some((p) => p.includes("[Verify Gate]")));
 });
 
-test("runSandForge recovers dependency-ordered tasks and emits unfixable report when maxIterations exceeded", async () => {
-  let currentTaskId = "";
-  const implementOrder: string[] = [];
+test("runSandForge runs independent tasks in parallel waves and defers dependent tasks until dependencies merge", async () => {
+  let activeCount = 0;
+  let maxConcurrent = 0;
+  const ranOrder: string[] = [];
+
   const { deps } = makeFakeDeps({
     sandbox: {
       async start() {
         return {
           async exec(cmd) {
-            if (currentTaskId === "B" && cmd === "test") {
-              return { exitCode: 1, output: "AssertionError: token mismatch" };
-            }
+            if (cmd === "test") return { exitCode: 0, output: "" };
             return { exitCode: 0, output: "" };
           },
           async destroy() {},
@@ -143,16 +143,62 @@ test("runSandForge recovers dependency-ordered tasks and emits unfixable report 
         return [
           { id: "C", title: "UI integration", dependsOn: ["A"] },
           { id: "A", title: "Core API" },
-          { id: "B", title: "Broken migration" },
+          { id: "B", title: "Docs" },
         ];
       },
       async implementTask(task) {
-        currentTaskId = task.id;
-        implementOrder.push(task.id);
+        activeCount += 1;
+        maxConcurrent = Math.max(maxConcurrent, activeCount);
+        ranOrder.push(task.id);
+        await new Promise((r) => setTimeout(r, 15));
+        activeCount -= 1;
       },
-      async fixTask(task) {
-        currentTaskId = task.id;
+      async fixTask() {},
+    },
+  });
+
+  const result = await runSandForge(
+    {
+      repoDir: "/tmp/fake-repo",
+      input: { kind: "prompt", label: "Feature", content: "Build feature" },
+      mergePolicy: "auto_merge",
+      verifyGates: [{ name: "tdd", command: "test" }],
+    },
+    deps,
+  );
+
+  const byId = Object.fromEntries(result.state.tasks.map((t) => [t.id, t]));
+  assert.equal(byId.A?.status, "merged");
+  assert.equal(byId.B?.status, "merged");
+  assert.equal(byId.C?.status, "merged");
+  assert.ok(maxConcurrent >= 2, `expected parallel wave >= 2, got ${maxConcurrent}`);
+  assert.equal(ranOrder.at(-1), "C");
+});
+
+test("runSandForge emits unfixable report when maxIterations exceeded", async () => {
+  const { deps } = makeFakeDeps({
+    sandbox: {
+      async start({ worktreeDir }) {
+        return {
+          async exec(cmd) {
+            if (worktreeDir.includes("task-B") && cmd === "test") {
+              return { exitCode: 1, output: "AssertionError: token mismatch" };
+            }
+            return { exitCode: 0, output: "" };
+          },
+          async destroy() {},
+        };
       },
+    },
+    agent: {
+      async decompose() {
+        return [
+          { id: "A", title: "Core API" },
+          { id: "B", title: "Broken migration" },
+        ];
+      },
+      async implementTask() {},
+      async fixTask() {},
     },
   });
 
@@ -173,9 +219,7 @@ test("runSandForge recovers dependency-ordered tasks and emits unfixable report 
 
   const byId = Object.fromEntries(result.state.tasks.map((t) => [t.id, t]));
   assert.equal(byId.A?.status, "merged");
-  assert.equal(byId.C?.status, "merged");
   assert.equal(byId.B?.status, "unfixable");
   assert.ok(byId.B?.report);
   assert.equal(result.state.container.status, "destroyed");
-  assert.deepEqual(implementOrder, ["C", "A", "B", "C"]);
 });

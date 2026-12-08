@@ -58,7 +58,23 @@ export function createDockerSandboxProvider(
 
   return {
     async start({ worktreeDir, repoDir }) {
+      const uid = process.getuid?.();
+      const gid = process.getgid?.();
       const dockerArgs = ["run", "-d", "--rm", "-v", `${worktreeDir}:${workdir}`];
+
+      if (uid !== undefined && gid !== undefined) {
+        dockerArgs.push("--user", `${uid}:${gid}`);
+      }
+      dockerArgs.push(
+        "-e",
+        "HOME=/tmp/sandforge-home",
+        "-e",
+        "GIT_CONFIG_COUNT=1",
+        "-e",
+        "GIT_CONFIG_KEY_0=safe.directory",
+        "-e",
+        "GIT_CONFIG_VALUE_0=*",
+      );
 
       if (repoDir) {
         const gitDir = join(repoDir, ".git");

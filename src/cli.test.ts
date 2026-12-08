@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatTaskTable, parseCliArgs } from "./cli.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { formatTaskTable, loadEnvDefaults, parseCliArgs } from "./cli.ts";
 import { createTask } from "./lifecycle.ts";
 
 test("parseCliArgs parses target, --auto-merge, --agent, --image, and --verify flags", () => {
@@ -72,4 +75,26 @@ test("formatTaskTable renders compact green checkmarks and red X marks", () => {
   assert.match(table, /\x1b\[31m✗\x1b\[0m/);
   assert.match(table, /Sum function/);
   assert.match(table, /Task B:/);
+});
+
+test("loadEnvDefaults loads project .env over SandForge global .env", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sf-env-test-"));
+  const globalDir = path.join(root, "global");
+  const projectDir = path.join(root, "project");
+  fs.mkdirSync(globalDir);
+  fs.mkdirSync(projectDir);
+  fs.writeFileSync(path.join(globalDir, ".env"), "SF_TEST_A=global\nSF_TEST_B=global\n");
+  fs.writeFileSync(path.join(projectDir, ".env"), "SF_TEST_A=project\n");
+
+  try {
+    delete process.env.SF_TEST_A;
+    delete process.env.SF_TEST_B;
+    loadEnvDefaults(projectDir, globalDir);
+    assert.equal(process.env.SF_TEST_A, "project");
+    assert.equal(process.env.SF_TEST_B, "global");
+  } finally {
+    delete process.env.SF_TEST_A;
+    delete process.env.SF_TEST_B;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

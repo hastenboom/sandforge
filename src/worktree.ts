@@ -13,8 +13,14 @@ export interface MergeBranchOptions {
   branch: string;
 }
 
+export interface CommitWorktreeOptions {
+  worktreeDir: string;
+  message: string;
+}
+
 export interface WorktreeAdapter {
   createWorktree(spec: WorktreeSpec): void;
+  commitWorktree?(opts: CommitWorktreeOptions): void;
   mergeBranch(opts: MergeBranchOptions): void;
   removeWorktree(spec: WorktreeSpec): void;
 }
@@ -29,6 +35,20 @@ export function createWorktree(spec: WorktreeSpec): void {
     ["worktree", "add", "-b", spec.branch, spec.worktreeDir],
     { cwd: spec.repoDir, stdio: "pipe" },
   );
+}
+
+export function commitWorktree(opts: CommitWorktreeOptions): void {
+  execFileSync("git", ["add", "-A"], { cwd: opts.worktreeDir, stdio: "pipe" });
+  const status = execFileSync("git", ["status", "--porcelain"], {
+    cwd: opts.worktreeDir,
+    encoding: "utf8",
+  });
+  if (status.trim()) {
+    execFileSync("git", ["commit", "-m", opts.message], {
+      cwd: opts.worktreeDir,
+      stdio: "pipe",
+    });
+  }
 }
 
 /**
@@ -65,6 +85,7 @@ export function removeWorktree(spec: WorktreeSpec): void {
 
 export const gitWorktreeAdapter: WorktreeAdapter = {
   createWorktree,
+  commitWorktree,
   mergeBranch,
   removeWorktree,
 };

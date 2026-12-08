@@ -1,7 +1,7 @@
 #!/usr/bin/env -S node --experimental-strip-types
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { createCliAgentRunner, type AgentKind } from "./agent-adapter.ts";
@@ -118,10 +118,17 @@ function setGateCommand(gates: VerifyGate[], name: string, command: string): voi
   }
 }
 
-export function loadEnvDefaults(cwd = process.cwd()): void {
-  const envPath = join(cwd, ".env");
-  if (existsSync(envPath) && typeof process.loadEnvFile === "function") {
-    process.loadEnvFile(envPath);
+export function loadEnvDefaults(
+  cwd = process.cwd(),
+  sandforgeRoot = resolve(dirname(new URL(import.meta.url).pathname), ".."),
+): void {
+  if (typeof process.loadEnvFile !== "function") return;
+  const projectEnv = join(cwd, ".env");
+  const globalEnv = join(sandforgeRoot, ".env");
+  // Load project .env first, then SandForge global .env as fallback (process.loadEnvFile preserves existing keys)
+  if (existsSync(projectEnv)) process.loadEnvFile(projectEnv);
+  if (resolve(globalEnv) !== resolve(projectEnv) && existsSync(globalEnv)) {
+    process.loadEnvFile(globalEnv);
   }
 }
 
@@ -261,6 +268,7 @@ function resolveHostAgentContainerConfig(kind: AgentKind): {
   env: Record<string, string>;
 } {
   const home = homedir();
+  const containerHome = "/tmp/sandforge-home";
   const mounts: string[] = [];
   const env: Record<string, string> = {};
 
@@ -268,16 +276,16 @@ function resolveHostAgentContainerConfig(kind: AgentKind): {
     const agyBin = join(home, ".local", "bin", "agy");
     const geminiDir = join(home, ".gemini");
     if (existsSync(agyBin)) mounts.push(`${agyBin}:/usr/local/bin/agy:ro`);
-    if (existsSync(geminiDir)) mounts.push(`${geminiDir}:/root/.gemini`);
+    if (existsSync(geminiDir)) mounts.push(`${geminiDir}:${containerHome}/.gemini`);
   } else if (kind === "claude") {
     const claudeDir = join(home, ".claude");
-    if (existsSync(claudeDir)) mounts.push(`${claudeDir}:/root/.claude`);
+    if (existsSync(claudeDir)) mounts.push(`${claudeDir}:${containerHome}/.claude`);
     if (process.env.ANTHROPIC_API_KEY) {
       env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
     }
   } else if (kind === "codex") {
     const codexDir = join(home, ".codex");
-    if (existsSync(codexDir)) mounts.push(`${codexDir}:/root/.codex`);
+    if (existsSync(codexDir)) mounts.push(`${codexDir}:${containerHome}/.codex`);
     if (process.env.OPENAI_API_KEY) {
       env.OPENAI_API_KEY = process.env.OPENAI_API_KEY;
     }

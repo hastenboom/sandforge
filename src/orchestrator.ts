@@ -264,10 +264,17 @@ export async function runSandForge(
           const finalTask = findTask(state, outcome.taskId)!;
 
           if (finalTask.status === "merged") {
-            const commitMsg = shellQuote(`feat(${finalTask.id}): ${finalTask.title}`);
-            await outcome.taskSandbox.exec(
-              `git add -A && (git diff --cached --quiet || git commit -m ${commitMsg})`,
-            );
+            const commitMsg = `feat(${finalTask.id}): ${finalTask.title}`;
+            if (deps.worktree.commitWorktree) {
+              deps.worktree.commitWorktree({
+                worktreeDir: outcome.taskWorktreeDir,
+                message: commitMsg,
+              });
+            } else {
+              await outcome.taskSandbox.exec(
+                `git add -A && (git diff --cached --quiet || git commit -m ${shellQuote(commitMsg)})`,
+              );
+            }
             deps.worktree.mergeBranch({
               repoDir: options.repoDir,
               branch: outcome.taskBranch,

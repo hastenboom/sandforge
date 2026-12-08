@@ -227,11 +227,11 @@ function reject(state: SandForgeState, message: string): SandForgeState {
   return next;
 }
 
-function findTask(state: SandForgeState, taskId: string): Task | undefined {
+export function findTask(state: SandForgeState, taskId: string): Task | undefined {
   return state.tasks.find((t) => t.id === taskId);
 }
 
-function areDependenciesSatisfied(state: SandForgeState, task: Task): boolean {
+export function areDependenciesSatisfied(state: SandForgeState, task: Task): boolean {
   return task.dependsOn.every((depId) => {
     const dep = findTask(state, depId);
     return (
@@ -239,6 +239,14 @@ function areDependenciesSatisfied(state: SandForgeState, task: Task): boolean {
       (dep.status === "ready_to_merge" || dep.status === "merged")
     );
   });
+}
+
+export function getWaitingTasks(state: SandForgeState): Task[] {
+  return state.tasks.filter((t) => t.status === "waiting_dependency");
+}
+
+export function hasMergedTasks(state: SandForgeState): boolean {
+  return state.tasks.some((t) => t.status === "merged");
 }
 
 function getDiscardedDependencies(state: SandForgeState, task: Task): string[] {

@@ -1,0 +1,62 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+export interface WorktreeSpec {
+  repoDir: string;
+  branch: string;
+  worktreeDir: string;
+}
+
+export interface MergeBranchOptions {
+  repoDir: string;
+  branch: string;
+}
+
+export interface WorktreeAdapter {
+  createWorktree(spec: WorktreeSpec): void;
+  mergeBranch(opts: MergeBranchOptions): void;
+  removeWorktree(spec: WorktreeSpec): void;
+}
+
+/**
+ * Creates a new branch and isolated Git worktree at `worktreeDir`.
+ */
+export function createWorktree(spec: WorktreeSpec): void {
+  mkdirSync(dirname(spec.worktreeDir), { recursive: true });
+  execFileSync(
+    "git",
+    ["worktree", "add", "-b", spec.branch, spec.worktreeDir],
+    { cwd: spec.repoDir, stdio: "pipe" },
+  );
+}
+
+/**
+ * Merges `branch` into the current checked-out branch of `repoDir`.
+ */
+export function mergeBranch(opts: MergeBranchOptions): void {
+  execFileSync("git", ["merge", "--no-ff", "--no-edit", opts.branch], {
+    cwd: opts.repoDir,
+    stdio: "pipe",
+  });
+}
+
+/**
+ * Removes the Git worktree and deletes its temporary branch.
+ */
+export function removeWorktree(spec: WorktreeSpec): void {
+  execFileSync("git", ["worktree", "remove", "--force", spec.worktreeDir], {
+    cwd: spec.repoDir,
+    stdio: "pipe",
+  });
+  execFileSync("git", ["branch", "-D", spec.branch], {
+    cwd: spec.repoDir,
+    stdio: "pipe",
+  });
+}
+
+export const gitWorktreeAdapter: WorktreeAdapter = {
+  createWorktree,
+  mergeBranch,
+  removeWorktree,
+};
